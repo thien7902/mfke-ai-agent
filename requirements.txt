@@ -48,4 +48,12 @@ pytest-mock==3.14.0
 #     to FalkorDriver in embedded mode (see memory_service._build_driver).
 #   - `anthropic`: AnthropicClient for LLM-driven extraction.
 # Only `falkordb,anthropic` is needed for server mode (FalkorDB container).
-graphiti-core[falkordb,falkordblite,anthropic]>=0.31.2
+#
+# Pins are exact and must move TOGETHER: falkordblite 0.12.x's bundled
+# falkordb.so writes GRAPH.EFFECT effects-buffer format v3, which cannot
+# load AOF data written by 0.11.x (format v2) — the server aborts at load
+# ("Diverged applying GRAPH.EFFECT ... shutting down"), which killed memory
+# init in v2.5.5. Upgrading requires a data migration or wiping the
+# persistent GRAPHITI_DB_PATH volume.
+graphiti-core[falkordb,falkordblite,anthropic]==0.31.2
+falkordblite==0.11.0

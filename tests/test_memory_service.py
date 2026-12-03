@@ -184,14 +184,41 @@ async def test_add_episode_raises_on_ingest_failure():
 
 
 @pytest.mark.asyncio
-async def test_add_episode_raises_when_not_initialized():
-    """When MemoryService init failed at startup, add_episode surfaces RuntimeError."""
+async def test_add_episode_auto_inits_then_raises_when_init_keeps_failing():
+    """add_episode retries init on first use; if init still fails, RuntimeError surfaces."""
     with patch("src.bot.services.memory_service.bot_config") as cfg:
         cfg.graphiti_memory_enabled = True
         svc = MemoryService()
         svc._initialized = False
+        svc.initialize = AsyncMock(side_effect=RuntimeError("embedder down"))
         with pytest.raises(RuntimeError, match="not initialized"):
             await svc.add_episode("valid text")
+        svc.initialize.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_add_episode_auto_init_recovers():
+    """If the delayed init succeeds, add_episode proceeds instead of failing."""
+    with patch("src.bot.services.memory_service.bot_config") as cfg:
+        cfg.graphiti_memory_enabled = True
+        cfg.graphiti_group_id = "global"
+
+        svc = MemoryService()
+        svc._initialized = False
+
+        async def fake_initialize():
+            svc._initialized = True
+
+        svc.initialize = AsyncMock(side_effect=fake_initialize)
+
+        fake_result = MagicMock()
+        fake_result.uuid = "ep-999"
+        svc._graphiti = MagicMock()
+        svc._graphiti.add_episode = AsyncMock(return_value=fake_result)
+
+        uuid_out = await svc.add_episode("recovered text")
+        assert uuid_out == "ep-999"
+        svc.initialize.assert_awaited_once()
 
 
 def test_build_embedder_uses_config_defaults():

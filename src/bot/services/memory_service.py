@@ -309,14 +309,23 @@ class MemoryService:
             logger.warning("add_episode_called_but_disabled")
             return None
         if not self._initialized:
-            logger.error(
-                "add_episode_called_but_not_initialized",
-                hint="MemoryService.initialize() failed at startup — "
-                     "check earlier 'memory_init_failed_bot_continues' log "
-                     "for the cause (FalkorDB unreachable, embedder env "
-                     "missing, graphiti_core import error, etc.)",
-            )
-            raise RuntimeError("MemoryService is not initialized")
+            # Auto-init on first use (same self-healing as retrieve_relevant):
+            # startup init is best-effort and may have failed transiently
+            # (FalkorDB not yet ready, embedder hiccup). Retry now so
+            # /addmemory works once the dependency is actually up.
+            try:
+                await self.initialize()
+            except Exception as e:
+                logger.error(
+                    "add_episode_init_failed",
+                    hint="MemoryService.initialize() keeps failing — "
+                         "check earlier 'memory_init_failed_at_step' log "
+                         "for the cause (FalkorDB unreachable, embedder env "
+                         "missing, graphiti_core import error, etc.)",
+                    error=str(e),
+                    error_type=type(e).__name__,
+                )
+                raise RuntimeError("MemoryService is not initialized") from e
         if not text or not text.strip():
             return None
         return await self._run_async(
