@@ -140,7 +140,12 @@ class Config:
     # chat_template_kwargs + top-level key). Entity extraction needs no
     # reasoning; disabling it prevents reasoning-token budget exhaustion and
     # speeds up /addmemory significantly.
-    graphiti_disable_thinking: bool = True
+    # DEFAULT OFF: some gateways (probed NVIDIA integrate.api.nvidia.com)
+    # hard-reject the parameter with 400 "Unsupported parameter(s):
+    # enable_thinking" instead of ignoring unknown keys — this broke every
+    # graphiti call in v2.5.9/v2.5.10. Enable only for backends that are
+    # known to accept it (vLLM, DashScope).
+    graphiti_disable_thinking: bool = False
 
     # Cluster health probe. When enabled, the bot spawns a background
     # asyncio task that probes every kubeconfig in `cluster_probe_kubeconfig_dir`
@@ -338,7 +343,7 @@ def load_config() -> Config:
         graphiti_embedding_dim=int(os.getenv("GRAPHITI_EMBEDDING_DIM", "1024")),
         graphiti_structured_output_mode=os.getenv("GRAPHITI_STRUCTURED_OUTPUT_MODE", "json_schema"),
         graphiti_llm_max_tokens=int(os.getenv("GRAPHITI_LLM_MAX_TOKENS", "262144")),
-        graphiti_disable_thinking=os.getenv("GRAPHITI_DISABLE_THINKING", "true").lower() in ("1", "true", "yes", "on"),
+        graphiti_disable_thinking=os.getenv("GRAPHITI_DISABLE_THINKING", "false").lower() in ("1", "true", "yes", "on"),
         cluster_probe_enabled=os.getenv("CLUSTER_PROBE_ENABLED", "").lower() in ("1", "true", "yes", "on"),
         cluster_probe_kubeconfig_dir=os.getenv("CLUSTER_PROBE_KUBECONFIG_DIR", "/root/kubeconfig"),
         cluster_probe_chat_id=int(os.getenv("CLUSTER_PROBE_CHAT_ID")) if os.getenv("CLUSTER_PROBE_CHAT_ID") else None,

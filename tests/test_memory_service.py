@@ -277,6 +277,7 @@ async def test_openai_generic_client_gets_structured_output_mode():
                          max_tokens=None):
                 captured["mode"] = structured_output_mode
                 captured["max_tokens"] = max_tokens
+                self.client = MagicMock()
 
         class FakeGraphiti:
             def __init__(self, graph_driver=None, llm_client=None, embedder=None):
@@ -291,7 +292,7 @@ async def test_openai_generic_client_gets_structured_output_mode():
             return fake_driver
 
         cfg.graphiti_llm_max_tokens = 32768
-        cfg.graphiti_disable_thinking = False
+        cfg.graphiti_disable_thinking = True
 
         with patch("src.bot.services.memory_service._import_graphiti") as imp, \
              patch.object(svc, "_build_driver", side_effect=fake_build_driver), \
