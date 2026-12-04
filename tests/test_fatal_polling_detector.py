@@ -31,6 +31,20 @@ def make_record(msg: str) -> logging.LogRecord:
     )
 
 
+def make_record_with_exc(msg: str, exc: BaseException) -> logging.LogRecord:
+    """Record mimicking PTB 22.8's _LOGGER.exception style: fixed message,
+    real exception attached via exc_info (what the traceback text carries)."""
+    return logging.LogRecord(
+        name="telegram.ext.Updater",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg=msg,
+        args=None,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+
+
 def test_real_log_line_triggers_exit():
     """The exact error from the user's logs should trigger exit + not-alive."""
     detector = FatalPollingDetector()
@@ -184,6 +198,54 @@ def test_ptb_normal_stop_debug_line_does_not_exit():
         detector.emit(make_record(msg))
         mock_os._exit.assert_not_called()
         mock_hc.set_bot_alive.assert_not_called()
+
+
+def test_exc_info_carries_pool_signature():
+    """PTB 22.8's cleanup logs a FIXED message with the exception in exc_info
+    (_LOGGER.exception, no %s substitution). The pool signatures ('pool
+    timeout', 'all connections...') live inside the TimedOut exception text,
+    so the detector must scan the exception chain too — message-only scanning
+    can never match, which is exactly why the v2.3.3 signatures were dead
+    code on PTB 22.8 (production) despite the user's traceback."""
+    detector = FatalPollingDetector()
+    msg = (
+        "Error while calling `get_updates` one more time to mark all fetched "
+        "updates. Suppressing error to ensure graceful shutdown. When polling "
+        "for updates is restarted, updates may be fetched again. Please adjust "
+        "timeouts via `ApplicationBuilder` or the parameter "
+        "`get_updates_request` of `Bot`."
+    )
+    exc = Exception(
+        "Pool timeout: All connections in the connection pool are occupied. "
+        "Request was *not* sent to Telegram."
+    )
+    with patch.object(main_mod, "os") as mock_os, \
+         patch.object(main_mod, "health_checker") as mock_hc:
+        detector.emit(make_record_with_exc(msg, exc))
+        mock_os._exit.assert_called_once_with(1)
+        mock_hc.set_bot_alive.assert_called_once_with(False)
+
+
+def test_exc_info_exception_chain_follows_cause():
+    """httpx wraps PoolTimeout as __cause__ of telegram.error.TimedOut — the
+    detector must follow the __cause__/__context__ chain."""
+    detector = FatalPollingDetector()
+    inner = Exception("pool timeout - all connections occupied")
+    outer = Exception("TimedOut")
+    outer.__cause__ = inner
+    with patch.object(main_mod, "os") as mock_os:
+        detector.emit(make_record_with_exc("fixed message without signatures", outer))
+        mock_os._exit.assert_called_once_with(1)
+
+
+def test_exc_info_without_signatures_no_exit():
+    """A fixed-message record with a benign exception must not exit."""
+    detector = FatalPollingDetector()
+    with patch.object(main_mod, "os") as mock_os:
+        detector.emit(
+            make_record_with_exc("some fixed message", Exception("benign"))
+        )
+        mock_os._exit.assert_not_called()
 
 
 def test_main_attaches_detector_to_updater_logger():

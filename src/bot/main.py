@@ -133,14 +133,32 @@ class FatalPollingDetector(logging.Handler):
             msg = record.getMessage().lower()
         except Exception:
             return
-        if any(sig in msg for sig in FATAL_POLLING_ERRORS):
+        # PTB 22.8 logs most error paths with the exception in exc_info rather
+        # than substituted into the message text (e.g. _get_updates_cleanup's
+        # _LOGGER.exception, polling_action_cb's _LOGGER.critical). The pool
+        # signatures ('pool timeout', ...) live inside the TimedOut exception
+        # raised by HTTPXRequest — scan the formatted exception chain too,
+        # otherwise those signatures can never match.
+        exc_text = ""
+        if record.exc_info:
+            try:
+                parts = []
+                exc = record.exc_info[1]
+                while exc is not None and len(parts) < 5:
+                    parts.append(f"{type(exc).__name__}: {exc}")
+                    exc = exc.__cause__ or exc.__context__
+                exc_text = " | ".join(parts).lower()
+            except Exception:
+                exc_text = ""
+        full_text = msg + "\n" + exc_text
+        if any(sig in full_text for sig in FATAL_POLLING_ERRORS):
             logger.error(
                 "Fatal TLS/certificate error in PTB Updater - exiting for container restart",
                 error=record.getMessage(),
             )
             health_checker.set_bot_alive(False)
             os._exit(1)
-        if any(sig in msg for sig in POOL_WEDGE_ERRORS):
+        if any(sig in full_text for sig in POOL_WEDGE_ERRORS):
             import time
             now = time.time()
             self._wedge_hits = [t for t in self._wedge_hits if now - t <= POOL_WEDGE_WINDOW_SECONDS]
@@ -454,6 +472,7 @@ class TelegramBot:
         # Fast-recovery state: connectivity is proven good again.
         self._poll_error_times.clear()
         self._poll_pool_resets = 0
+        health_checker.clear_recovery()
 
     async def _note_polling_error(self, exc: BaseException) -> None:
         """Record a getUpdates failure and escalate when the storm persists.
@@ -516,6 +535,9 @@ class TelegramBot:
                 last_error=f"{type(exc).__name__}: {exc}",
             )
             self._poll_error_times.clear()
+            health_checker.set_recovery_in_progress(
+                f"polling error storm - httpx client rebuild #{reset_no}"
+            )
             await self._rebuild_poll_httpx_clients(reset_no)
 
     async def _rebuild_poll_httpx_clients(self, reset_no: int) -> None:
@@ -790,6 +812,9 @@ async def main():
                         "No Telegram updates received for 30+ minutes - restarting polling",
                         minutes_idle=time_since_update / 60,
                         attempt=bot.polling_restarts,
+                    )
+                    health_checker.set_recovery_in_progress(
+                        f"idle watchdog - in-place polling restart #{bot.polling_restarts}"
                     )
                     try:
                         await bot.application.updater.stop()

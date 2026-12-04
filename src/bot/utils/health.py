@@ -16,6 +16,12 @@ class HealthStatus:
     bot_alive: bool = True
     mongodb_connected: bool = True
     holmes_ready: bool = True
+    # True while an automatic polling-recovery is running (httpx client
+    # rebuild after a getUpdates error storm, or the idle-watchdog in-place
+    # polling restart). Informational: status codes stay 200 while bot_alive
+    # is still True — recovery can succeed, unlike a fatal exit.
+    recovering: bool = False
+    recovery_reason: str = ""
 
     @property
     def is_healthy(self) -> bool:
@@ -57,6 +63,8 @@ class HealthChecker:
         return web.json_response({
             "status": "healthy" if self.status.is_healthy else "unhealthy",
             "checks": checks,
+            "recovering": self.status.recovering,
+            "recovery_reason": self.status.recovery_reason,
         }, status=status_code)
 
     async def liveness_handler(self, request: web.Request) -> web.Response:
@@ -68,6 +76,8 @@ class HealthChecker:
         return web.json_response({
             "status": "alive" if self.status.bot_alive else "not_alive",
             "bot": self.status.bot_alive,
+            "recovering": self.status.recovering,
+            "recovery_reason": self.status.recovery_reason,
         }, status=status_code)
 
     async def readiness_handler(self, request: web.Request) -> web.Response:
@@ -82,6 +92,8 @@ class HealthChecker:
         return web.json_response({
             "status": "ready" if self.status.is_ready else "not_ready",
             "checks": checks,
+            "recovering": self.status.recovering,
+            "recovery_reason": self.status.recovery_reason,
         }, status=status_code)
 
     async def start(self):
@@ -104,6 +116,19 @@ class HealthChecker:
     def set_bot_alive(self, alive: bool):
         """Update bot alive status."""
         self.status.bot_alive = alive
+        if not alive:
+            self.status.recovering = False
+            self.status.recovery_reason = ""
+
+    def set_recovery_in_progress(self, reason: str) -> None:
+        """Mark that automatic polling/network recovery is running."""
+        self.status.recovering = True
+        self.status.recovery_reason = reason
+
+    def clear_recovery(self) -> None:
+        """Clear the recovery flag — recovery finished (or an update arrived)."""
+        self.status.recovering = False
+        self.status.recovery_reason = ""
 
     def set_mongodb_connected(self, connected: bool):
         """Update MongoDB connection status."""
