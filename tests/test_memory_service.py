@@ -316,7 +316,7 @@ async def test_disable_thinking_wraps_completion_create():
     so every graphiti extraction call sends enable_thinking=false (both vLLM
     chat_template_kwargs style and top-level) — reasoning-token budget burn
     is the root cause of EmptyResponseError on long /addmemory chunks."""
-    from src.bot.services.memory_service import _wrap_disable_thinking
+    from src.bot.services.memory_service import _wrap_llm_completions
 
     seen_kwargs = {}
 
@@ -334,9 +334,10 @@ async def test_disable_thinking_wraps_completion_create():
     llm.client = MagicMock()
     llm.client.chat = chat
 
-    _wrap_disable_thinking(llm)
+    _wrap_llm_completions(llm, max_tokens_override=262144, disable_thinking=True)
     await llm.client.chat.completions.create(model="m", messages=[])
 
+    assert seen_kwargs["max_tokens"] == 262144
     extra = seen_kwargs["extra_body"]
     assert extra["chat_template_kwargs"]["enable_thinking"] is False
     assert extra["enable_thinking"] is False
@@ -345,7 +346,7 @@ async def test_disable_thinking_wraps_completion_create():
 @pytest.mark.asyncio
 async def test_disable_thinking_preserves_existing_extra_body():
     """Wrapper must not clobber extra_body keys a caller already set."""
-    from src.bot.services.memory_service import _wrap_disable_thinking
+    from src.bot.services.memory_service import _wrap_llm_completions
 
     seen_kwargs = {}
 
@@ -359,7 +360,7 @@ async def test_disable_thinking_preserves_existing_extra_body():
     llm = MagicMock()
     llm.client.chat.completions.create = fake_create
 
-    _wrap_disable_thinking(llm)
+    _wrap_llm_completions(llm, max_tokens_override=262144, disable_thinking=True)
     await llm.client.chat.completions.create(
         model="m", messages=[], extra_body={"keep": 1}
     )
@@ -367,3 +368,75 @@ async def test_disable_thinking_preserves_existing_extra_body():
     extra = seen_kwargs["extra_body"]
     assert extra["keep"] == 1
     assert extra["enable_thinking"] is False
+
+
+@pytest.mark.asyncio
+async def test_max_tokens_override_applies_even_when_caller_passes_lower():
+    """Graphiti call sites (edge_operations etc.) pass max_tokens=16384
+    explicitly, which defeats the constructor value. The wrapper must win."""
+    from src.bot.services.memory_service import _wrap_llm_completions
+
+    seen_kwargs = {}
+
+    async def fake_create(**kwargs):
+        seen_kwargs.update(kwargs)
+        return MagicMock()
+
+    llm = MagicMock()
+    llm.client.chat.completions.create = fake_create
+
+    _wrap_llm_completions(llm, max_tokens_override=262144, disable_thinking=False)
+    await llm.client.chat.completions.create(model="m", messages=[], max_tokens=16384)
+
+    assert seen_kwargs["max_tokens"] == 262144
+
+
+@pytest.mark.asyncio
+async def test_empty_response_logs_diagnostics(caplog):
+    """When the gateway returns content='', the wrapper logs finish_reason
+    and reasoning-token usage so the real cause is visible in bot logs."""
+    from src.bot.services.memory_service import _wrap_llm_completions
+
+    empty_resp = MagicMock()
+    empty_resp.choices[0].message.content = ""
+    empty_resp.choices[0].finish_reason = "length"
+    empty_resp.model = "test-model"
+    usage = MagicMock()
+    usage.completion_tokens = 16384
+    usage.completion_tokens_details.reasoning_tokens = 16380
+    empty_resp.usage = usage
+
+    async def fake_create(**kwargs):
+        return empty_resp
+
+    llm = MagicMock()
+    llm.client.chat.completions.create = fake_create
+
+    _wrap_llm_completions(llm, max_tokens_override=262144, disable_thinking=False)
+    with caplog.at_level("ERROR"):
+        resp = await llm.client.chat.completions.create(model="m", messages=[])
+    assert resp is empty_resp  # response passes through untouched
+
+    assert any("graphiti_empty_response" in r.message for r in caplog.records)
+    # structlog's stdlib renderer serializes kwargs into the formatted msg
+    assert any('"finish_reason": "length"' in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_nonempty_response_no_diagnostics(caplog):
+    """Normal (non-empty) responses must not trigger the diagnostic log."""
+    from src.bot.services.memory_service import _wrap_llm_completions
+
+    ok_resp = MagicMock()
+    ok_resp.choices[0].message.content = '{"nodes": []}'
+
+    async def fake_create(**kwargs):
+        return ok_resp
+
+    llm = MagicMock()
+    llm.client.chat.completions.create = fake_create
+
+    _wrap_llm_completions(llm, max_tokens_override=262144, disable_thinking=False)
+    with caplog.at_level("ERROR"):
+        await llm.client.chat.completions.create(model="m", messages=[])
+    assert not any("graphiti_empty_response" in r.message for r in caplog.records)

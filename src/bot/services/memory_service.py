@@ -59,34 +59,70 @@ def _import_graphiti():
     return _graphiti
 
 
-def _wrap_disable_thinking(llm_client) -> None:
-    """Patch the client's chat completion call to disable reasoning output.
+def _wrap_llm_completions(llm_client, *, max_tokens_override: int, disable_thinking: bool) -> None:
+    """Patch the client's chat completion call with two fixes + diagnostics.
 
-    Qwen3-family thinking models burn the max_tokens budget on invisible
-    reasoning tokens; on long extraction prompts (large /addmemory chunks)
-    the budget runs out before any content is produced and the gateway
-    returns content="" → graphiti's EmptyResponseError after its 4 retries.
-    Entity extraction needs no reasoning. Extra keys unknown to a backend
-    are ignored by the gateway, so both Qwen3/vLLM styles are sent:
+    1. max_tokens override (ALWAYS): graphiti hardcodes per-call budgets at
+       call sites — edge_operations.extract_edges passes max_tokens=16384 and
+       node_operations dedupe clamps to 16384 — which DEFEATS the constructor
+       max_tokens (generate_response only falls back to self.max_tokens when
+       the caller passes None). Overriding at the HTTP layer is the only spot
+       that wins every call. Reasoning models burn this budget on invisible
+       thinking tokens; 16384 exhausted with zero content → EmptyResponseError
+       on long /addmemory chunks.
 
-      - vLLM:   chat_template_kwargs: {enable_thinking: false}
-      - others: enable_thinking: false (top-level, DashScope/Ollama-style)
+    2. disable_thinking (opt-in via GRAPHITI_DISABLE_THINKING): injects
+       enable_thinking=false both as vLLM chat_template_kwargs and top-level.
+       DEFAULT OFF: some gateways (probed NVIDIA integrate.api.nvidia.com)
+       hard-reject the parameter with 400 "Unsupported parameter(s)" instead
+       of ignoring unknown keys.
+
+    3. Empty-content diagnostics: when the gateway returns content="" log
+       finish_reason + reasoning-token usage so the actual cause (length cap,
+       refusal, json_schema unsupported, ...) is visible in bot logs instead
+       of just graphiti's bare "LLM returned an empty response".
     """
     client = llm_client.client
     original = client.chat.completions.create
 
-    async def create_no_thinking(*args, **kwargs):
-        extra = kwargs.get("extra_body")
-        if extra is None:
-            extra = {}
-            kwargs["extra_body"] = extra
-        if isinstance(extra, dict):
-            extra.setdefault("chat_template_kwargs", {}).setdefault("enable_thinking", False)
-            extra.setdefault("enable_thinking", False)
-        return await original(*args, **kwargs)
+    async def create_patched(*args, **kwargs):
+        if max_tokens_override and max_tokens_override > 0:
+            kwargs["max_tokens"] = max_tokens_override
+        if disable_thinking:
+            extra = kwargs.get("extra_body")
+            if extra is None:
+                extra = {}
+                kwargs["extra_body"] = extra
+            if isinstance(extra, dict):
+                extra.setdefault("chat_template_kwargs", {}).setdefault("enable_thinking", False)
+                extra.setdefault("enable_thinking", False)
+        response = await original(*args, **kwargs)
+        try:
+            choice = response.choices[0]
+            if not (choice.message.content or ""):
+                usage = getattr(response, "usage", None)
+                reasoning = getattr(getattr(usage, "completion_tokens_details", None),
+                                    "reasoning_tokens", None)
+                logger.error(
+                    "graphiti_empty_response",
+                    finish_reason=getattr(choice, "finish_reason", None),
+                    model=getattr(response, "model", None),
+                    max_tokens=kwargs.get("max_tokens"),
+                    completion_tokens=getattr(usage, "completion_tokens", None),
+                    reasoning_tokens=reasoning,
+                    hint="finish_reason=length => token budget exhausted (thinking "
+                         "burn or long chunk); otherwise gateway rejected the "
+                         "request shape (try GRAPHITI_STRUCTURED_OUTPUT_MODE="
+                         "json_object) or the model refused",
+                )
+        except Exception:
+            pass
+        return response
 
-    client.chat.completions.create = create_no_thinking
-    logger.info("graphiti_thinking_disabled")
+    client.chat.completions.create = create_patched
+    if disable_thinking:
+        logger.info("graphiti_thinking_disabled")
+    logger.info("graphiti_max_tokens_forced", max_tokens=max_tokens_override)
 
 
 class MemoryService:
@@ -207,8 +243,15 @@ class MemoryService:
                     max_tokens=bot_config.graphiti_llm_max_tokens,
                     structured_output_mode=bot_config.graphiti_structured_output_mode,
                 )
-                if bot_config.graphiti_disable_thinking:
-                    _wrap_disable_thinking(llm_client)
+                if bot_config.graphiti_disable_thinking or (
+                    bot_config.graphiti_llm_max_tokens
+                    and bot_config.graphiti_llm_max_tokens > 0
+                ):
+                    _wrap_llm_completions(
+                        llm_client,
+                        max_tokens_override=bot_config.graphiti_llm_max_tokens,
+                        disable_thinking=bot_config.graphiti_disable_thinking,
+                    )
 
                 logger.info("memory_init_step",
                             step="build_embedder",
