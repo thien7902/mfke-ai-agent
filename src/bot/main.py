@@ -79,10 +79,14 @@ POOL_WEDGE_ERRORS = (
     'pool timeout',
     'pooltimeout',
     'all connections in the connection pool are occupied',
-    # PTB's stop()-time cleanup logs this with a literal `%s` (the exception
-    # is not substituted into the message — it's printed separately via the
-    # formatter). Match on the literal template so the detector still fires.
-    'mark all fetched updates as read',
+    # PTB's stop()-time cleanup getUpdates call logs this fixed message when
+    # it hits the wedged pool (Updater._get_updates_cleanup, _LOGGER.exception).
+    # Wording differs across PTB versions — 21.4: "...mark all fetched updates
+    # as read: %s.", 22.8: "...mark all fetched updates." — so match the
+    # shared prefix. Deliberately starts with "error while calling" so the
+    # normal DEBUG line "Calling `get_updates` one more time to mark all
+    # fetched updates as read." (emitted on every clean stop) never matches.
+    'error while calling `get_updates` one more time to mark all fetched updates',
 )
 # Exit after this many pool-wedge log lines within this many seconds.
 # Threshold = 1 because a single PoolTimeout from PTB's Updater is enough

@@ -128,27 +128,62 @@ def test_pool_wedge_first_hit_exits():
         mock_hc.set_bot_alive.assert_called_once_with(False)
 
 
-def test_ptb_cleanup_log_triggers_exit():
-    """PTB's stop()-time cleanup logs `mark all fetched updates as read: %s`
-    with a literal `%s` (the exception is NOT substituted into the message).
-    The detector must match the literal template too — otherwise a wedged
-    pool that only surfaces during cleanup would not exit, and the
-    in-place polling restart would re-use the same wedged httpx client
-    (PTB doesn't recreate it on start_polling)."""
+@pytest.mark.parametrize(
+    "ptb_version, cleanup_msg",
+    [
+        # PTB 22.8 (production image) — exception NOT substituted into msg,
+        # traceback goes to exc_info instead.
+        (
+            "22.8",
+            "Error while calling `get_updates` one more time to mark all "
+            "fetched updates. Suppressing error to ensure graceful shutdown. "
+            "When polling for updates is restarted, updates may be fetched "
+            "again. Please adjust timeouts via `ApplicationBuilder` or the "
+            "parameter `get_updates_request` of `Bot`.",
+        ),
+        # PTB 21.4 (older local env) — had "as read: %s" with literal %s.
+        (
+            "21.4",
+            "Error while calling `get_updates` one more time to mark all "
+            "fetched updates as read: %s. Suppressing error to ensure "
+            "graceful shutdown. When polling for updates is restarted, "
+            "updates may be fetched again. Please adjust timeouts via "
+            "`ApplicationBuilder` or the parameter `get_updates_request` of "
+            "`Bot`.",
+        ),
+    ],
+)
+def test_ptb_cleanup_log_triggers_exit(ptb_version, cleanup_msg):
+    """PTB's stop()-time cleanup getUpdates hits the wedged pool and logs
+    `Error while calling get_updates one more time to mark all fetched
+    updates...` via _LOGGER.exception. The detector must match this line
+    on every PTB version we run — otherwise a wedged pool that only
+    surfaces during cleanup would not exit, and the in-place polling
+    restart would re-use the same wedged httpx client (PTB doesn't
+    recreate it on start_polling). Wording differs between 21.4 ("as
+    read: %s.") and 22.8 (no "as read") — see POOL_WEDGE_ERRORS."""
     detector = FatalPollingDetector()
-    msg = (
-        "Error while calling `get_updates` one more time to mark all "
-        "fetched updates as read: %s. Suppressing error to ensure "
-        "graceful shutdown. When polling for updates is restarted, "
-        "updates may be fetched again. Please adjust timeouts via "
-        "`ApplicationBuilder` or the parameter `get_updates_request` of "
-        "`Bot`."
-    )
+    with patch.object(main_mod, "os") as mock_os, \
+         patch.object(main_mod, "health_checker") as mock_hc:
+        detector.emit(make_record(cleanup_msg))
+        mock_os._exit.assert_called_once_with(1)
+        mock_hc.set_bot_alive.assert_called_once_with(False)
+
+
+def test_ptb_normal_stop_debug_line_does_not_exit():
+    """PTB emits `Calling get_updates one more time to mark all fetched
+    updates as read.` at DEBUG on every CLEAN stop. The substring
+    "mark all fetched updates" alone would false-positive on this line —
+    the wedge signature must stay anchored to the "error while calling"
+    error wording."""
+    detector = FatalPollingDetector()
+    msg = ("Calling `get_updates` one more time to mark all fetched "
+           "updates as read.")
     with patch.object(main_mod, "os") as mock_os, \
          patch.object(main_mod, "health_checker") as mock_hc:
         detector.emit(make_record(msg))
-        mock_os._exit.assert_called_once_with(1)
-        mock_hc.set_bot_alive.assert_called_once_with(False)
+        mock_os._exit.assert_not_called()
+        mock_hc.set_bot_alive.assert_not_called()
 
 
 def test_main_attaches_detector_to_updater_logger():
