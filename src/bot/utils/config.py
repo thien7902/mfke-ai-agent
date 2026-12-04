@@ -129,6 +129,18 @@ class Config:
     # 'json_object' (loose JSON mode) injects the schema into the prompt
     # instead and only requires the gateway to honor response_format json_object.
     graphiti_structured_output_mode: str = "json_schema"
+    # Max output tokens for Graphiti extraction calls. Graphiti hardcodes
+    # 16384 unless overridden via the OpenAIGenericClient constructor (it
+    # ignores LLMConfig.max_tokens). Thinking models spend this budget on
+    # invisible reasoning tokens; long /addmemory chunks can exhaust it with
+    # zero content produced → EmptyResponseError. Raise for big budgets,
+    # or set graphiti_disable_thinking to stop the burn.
+    graphiti_llm_max_tokens: int = 262144  # 256K — serving stack clamps if lower
+    # Inject enable_thinking=false into Graphiti's completion calls (vLLM
+    # chat_template_kwargs + top-level key). Entity extraction needs no
+    # reasoning; disabling it prevents reasoning-token budget exhaustion and
+    # speeds up /addmemory significantly.
+    graphiti_disable_thinking: bool = True
 
     # Cluster health probe. When enabled, the bot spawns a background
     # asyncio task that probes every kubeconfig in `cluster_probe_kubeconfig_dir`
@@ -325,6 +337,8 @@ def load_config() -> Config:
         graphiti_embedding_model=os.getenv("GRAPHITI_EMBEDDING_MODEL", "Vietnamese_Embedding"),
         graphiti_embedding_dim=int(os.getenv("GRAPHITI_EMBEDDING_DIM", "1024")),
         graphiti_structured_output_mode=os.getenv("GRAPHITI_STRUCTURED_OUTPUT_MODE", "json_schema"),
+        graphiti_llm_max_tokens=int(os.getenv("GRAPHITI_LLM_MAX_TOKENS", "262144")),
+        graphiti_disable_thinking=os.getenv("GRAPHITI_DISABLE_THINKING", "true").lower() in ("1", "true", "yes", "on"),
         cluster_probe_enabled=os.getenv("CLUSTER_PROBE_ENABLED", "").lower() in ("1", "true", "yes", "on"),
         cluster_probe_kubeconfig_dir=os.getenv("CLUSTER_PROBE_KUBECONFIG_DIR", "/root/kubeconfig"),
         cluster_probe_chat_id=int(os.getenv("CLUSTER_PROBE_CHAT_ID")) if os.getenv("CLUSTER_PROBE_CHAT_ID") else None,

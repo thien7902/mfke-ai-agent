@@ -59,6 +59,36 @@ def _import_graphiti():
     return _graphiti
 
 
+def _wrap_disable_thinking(llm_client) -> None:
+    """Patch the client's chat completion call to disable reasoning output.
+
+    Qwen3-family thinking models burn the max_tokens budget on invisible
+    reasoning tokens; on long extraction prompts (large /addmemory chunks)
+    the budget runs out before any content is produced and the gateway
+    returns content="" → graphiti's EmptyResponseError after its 4 retries.
+    Entity extraction needs no reasoning. Extra keys unknown to a backend
+    are ignored by the gateway, so both Qwen3/vLLM styles are sent:
+
+      - vLLM:   chat_template_kwargs: {enable_thinking: false}
+      - others: enable_thinking: false (top-level, DashScope/Ollama-style)
+    """
+    client = llm_client.client
+    original = client.chat.completions.create
+
+    async def create_no_thinking(*args, **kwargs):
+        extra = kwargs.get("extra_body")
+        if extra is None:
+            extra = {}
+            kwargs["extra_body"] = extra
+        if isinstance(extra, dict):
+            extra.setdefault("chat_template_kwargs", {}).setdefault("enable_thinking", False)
+            extra.setdefault("enable_thinking", False)
+        return await original(*args, **kwargs)
+
+    client.chat.completions.create = create_no_thinking
+    logger.info("graphiti_thinking_disabled")
+
+
 class MemoryService:
     """Singleton-ish service wrapping Graphiti.
 
@@ -159,6 +189,8 @@ class MemoryService:
                             step="build_llm",
                             model=llm_model or "OpenAI default",
                             structured_output_mode=bot_config.graphiti_structured_output_mode,
+                            max_tokens=bot_config.graphiti_llm_max_tokens,
+                            disable_thinking=bot_config.graphiti_disable_thinking,
                             has_openai_key=bool(os.environ.get("OPENAI_API_KEY")),
                             openai_base=os.environ.get("OPENAI_API_BASE", "<unset>"))
                 llm_config = LLMConfig(
@@ -168,8 +200,15 @@ class MemoryService:
                 )
                 llm_client = OpenAIGenericClient(
                     config=llm_config,
+                    # NOTE: this param is NOT config.max_tokens — the generic
+                    # client ignores LLMConfig.max_tokens and hardcodes 16384
+                    # unless passed here. Reasoning models burn this budget on
+                    # thinking and return empty content (EmptyResponseError).
+                    max_tokens=bot_config.graphiti_llm_max_tokens,
                     structured_output_mode=bot_config.graphiti_structured_output_mode,
                 )
+                if bot_config.graphiti_disable_thinking:
+                    _wrap_disable_thinking(llm_client)
 
                 logger.info("memory_init_step",
                             step="build_embedder",

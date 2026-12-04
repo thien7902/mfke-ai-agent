@@ -273,8 +273,10 @@ async def test_openai_generic_client_gets_structured_output_mode():
         captured = {}
 
         class FakeClient:
-            def __init__(self, config=None, structured_output_mode=None):
+            def __init__(self, config=None, structured_output_mode=None,
+                         max_tokens=None):
                 captured["mode"] = structured_output_mode
+                captured["max_tokens"] = max_tokens
 
         class FakeGraphiti:
             def __init__(self, graph_driver=None, llm_client=None, embedder=None):
@@ -287,6 +289,9 @@ async def test_openai_generic_client_gets_structured_output_mode():
 
         def fake_build_driver(FalkorDriver):
             return fake_driver
+
+        cfg.graphiti_llm_max_tokens = 32768
+        cfg.graphiti_disable_thinking = False
 
         with patch("src.bot.services.memory_service._import_graphiti") as imp, \
              patch.object(svc, "_build_driver", side_effect=fake_build_driver), \
@@ -302,3 +307,62 @@ async def test_openai_generic_client_gets_structured_output_mode():
             await svc._initialize_on_loop()
 
     assert captured["mode"] == "json_object"
+    assert captured["max_tokens"] == 32768
+
+@pytest.mark.asyncio
+async def test_disable_thinking_wraps_completion_create():
+    """GRAPHITI_DISABLE_THINKING wraps the OpenAI client's completion create
+    so every graphiti extraction call sends enable_thinking=false (both vLLM
+    chat_template_kwargs style and top-level) — reasoning-token budget burn
+    is the root cause of EmptyResponseError on long /addmemory chunks."""
+    from src.bot.services.memory_service import _wrap_disable_thinking
+
+    seen_kwargs = {}
+
+    async def fake_create(**kwargs):
+        seen_kwargs.update(kwargs)
+        return MagicMock()
+
+    chat = MagicMock()
+    chat.completions.create = fake_create
+
+    class FakeLLMClient:
+        pass
+
+    llm = FakeLLMClient()
+    llm.client = MagicMock()
+    llm.client.chat = chat
+
+    _wrap_disable_thinking(llm)
+    await llm.client.chat.completions.create(model="m", messages=[])
+
+    extra = seen_kwargs["extra_body"]
+    assert extra["chat_template_kwargs"]["enable_thinking"] is False
+    assert extra["enable_thinking"] is False
+
+
+@pytest.mark.asyncio
+async def test_disable_thinking_preserves_existing_extra_body():
+    """Wrapper must not clobber extra_body keys a caller already set."""
+    from src.bot.services.memory_service import _wrap_disable_thinking
+
+    seen_kwargs = {}
+
+    async def fake_create(**kwargs):
+        seen_kwargs.update(kwargs)
+        return MagicMock()
+
+    chat = MagicMock()
+    chat.completions.create = fake_create
+
+    llm = MagicMock()
+    llm.client.chat.completions.create = fake_create
+
+    _wrap_disable_thinking(llm)
+    await llm.client.chat.completions.create(
+        model="m", messages=[], extra_body={"keep": 1}
+    )
+
+    extra = seen_kwargs["extra_body"]
+    assert extra["keep"] == 1
+    assert extra["enable_thinking"] is False
