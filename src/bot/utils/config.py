@@ -55,10 +55,15 @@ class Config:
     #   - Tier 2: after POLL_RECOVERY_MAX_RESETS tier-1 resets without a
     #     single successful update, exit the process so Docker restarts the
     #     container (proven to clear the wedge).
-    # The 30/60/90-min idle watchdog below stays as a backstop for silent
-    # failures that produce no exceptions at all.
     poll_recovery_fail_window_seconds: int = 180
     poll_recovery_max_resets: int = 2
+    # getUpdates heartbeat watchdog: silent wedges (TimedOut / PoolTimeout
+    # loops never reach error_callback) are detected from the time since the
+    # last successful getUpdates HTTP response. Healthy long-polls return at
+    # least every ~10s regardless of user traffic.
+    poll_stale_rebuild_seconds: int = 90
+    poll_stale_exit_seconds: int = 180
+    poll_updates_pool_size: int = 4
 
     # File uploads: max extracted text fed to Holmes, tmp dir for downloads,
     # and an optional vision model name (same provider as main LLM) used as
@@ -323,6 +328,9 @@ def load_config() -> Config:
         file_batch_quiet_period_seconds=float(os.getenv("FILE_BATCH_QUIET_PERIOD_SECONDS", "3")),
         poll_recovery_fail_window_seconds=int(os.getenv("POLL_RECOVERY_FAIL_WINDOW_SECONDS", "180")),
         poll_recovery_max_resets=int(os.getenv("POLL_RECOVERY_MAX_RESETS", "2")),
+        poll_stale_rebuild_seconds=int(os.getenv("POLL_STALE_REBUILD_SECONDS", "90")),
+        poll_stale_exit_seconds=int(os.getenv("POLL_STALE_EXIT_SECONDS", "180")),
+        poll_updates_pool_size=int(os.getenv("POLL_UPDATES_POOL_SIZE", "4")),
         file_upload_max_text_bytes=int(os.getenv("FILE_UPLOAD_MAX_TEXT_BYTES", str(10 * 1024 * 1024))),
         file_upload_tmp_dir=os.getenv("FILE_UPLOAD_TMP_DIR", "/tmp/bot_uploads"),
         vision_model=os.getenv("VISION_MODEL") or "Qwen3.8-27B",

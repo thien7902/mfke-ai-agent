@@ -1,5 +1,6 @@
 """Unit tests for the fast polling-recovery escalation (_note_polling_error /
-_rebuild_poll_httpx_clients / _polling_error_callback in src/bot/main.py).
+_rebuild_poll_httpx_clients / _polling_error_callback / _check_poll_heartbeat
+in src/bot/main.py).
 
 Covers the 502 Bad Gateway / Server-disconnected storm scenario: PTB retries
 forever with a wedged httpx pool, so tier 1 rebuilds the clients in place and
@@ -22,10 +23,12 @@ main_mod = importlib.import_module("src.bot.main")
 def make_bot():
     bot = main_mod.TelegramBot.__new__(main_mod.TelegramBot)
     bot.last_update_time = 0
-    bot.polling_restarts = 0
     bot._poll_error_times = []
     bot._poll_pool_resets = 0
     bot._poll_recovery_lock = asyncio.Lock()
+    bot._old_client_close_tasks = set()
+    bot.poll_heartbeat = None
+    bot._poll_stale_rebuilt = False
     return bot
 
 
@@ -130,43 +133,122 @@ def test_successful_update_clears_state():
     assert bot.last_update_time == FakeTime.value
 
 
-def test_rebuild_uses_shutdown_and_initialize_on_both_clients():
-    """Tier 1 must shutdown+initialize BOTH httpx request objects (getUpdates
-    pool=1 client and the general client) — PTB rebuilds a closed client on
-    next initialize(), giving fresh TCP/TLS without touching the polling task."""
+def _fake_req():
+    req = MagicMock()
+    old = MagicMock()
+    old.aclose = AsyncMock()
+    new = MagicMock()
+    req._client = old
+    req._build_client = MagicMock(return_value=new)
+    return req, old, new
+
+
+def test_rebuild_swaps_client_before_closing_old():
+    """The fresh client must be in place BEFORE the old one closes —
+    shutdown()+initialize() leaves a window where the polling task gets
+    RuntimeError("not initialized"), which PTB's retry loop does not catch.
+    The old client is closed only after the grace period."""
     bot = make_bot()
-    req0, req1 = MagicMock(), MagicMock()
-    req0.shutdown = AsyncMock()
-    req0.initialize = AsyncMock()
-    req1.shutdown = AsyncMock()
-    req1.initialize = AsyncMock()
+    (req0, old0, new0), (req1, old1, new1) = _fake_req(), _fake_req()
     bot.application = MagicMock()
     bot.application.bot._request = (req0, req1)
 
-    asyncio.run(bot._rebuild_poll_httpx_clients(reset_no=1))
+    async def run():
+        with patch.object(main_mod, "OLD_HTTPX_CLIENT_GRACE_SECONDS", 0):
+            await bot._rebuild_poll_httpx_clients(reset_no=1)
+            assert req0._client is new0 and req1._client is new1
+            await asyncio.gather(*list(bot._old_client_close_tasks))
 
-    req0.shutdown.assert_awaited_once()
-    req0.initialize.assert_awaited_once()
-    req1.shutdown.assert_awaited_once()
-    req1.initialize.assert_awaited_once()
+    asyncio.run(run())
+    old0.aclose.assert_awaited_once()
+    old1.aclose.assert_awaited_once()
+    assert bot._old_client_close_tasks == set()
+
+
+def test_rebuild_indices_only_touches_selected_client():
+    """Heartbeat path rebuilds only the getUpdates client (index 0)."""
+    bot = make_bot()
+    (req0, _, new0), (req1, old1, _) = _fake_req(), _fake_req()
+    bot.application = MagicMock()
+    bot.application.bot._request = (req0, req1)
+
+    asyncio.run(bot._rebuild_poll_httpx_clients(reset_no=0, indices=(0,)))
+
+    assert req0._client is new0
+    assert req1._client is old1
+    req1._build_client.assert_not_called()
 
 
 def test_rebuild_continues_when_one_client_fails():
-    """A failure on one request object must not skip the other (half-closed
-    client is still rebuilt by initialize() on next use)."""
+    """A failure on one request object must not skip the other."""
     bot = make_bot()
-    req0, req1 = MagicMock(), MagicMock()
-    req0.shutdown = AsyncMock(side_effect=RuntimeError("already closed"))
-    req0.initialize = AsyncMock()
-    req1.shutdown = AsyncMock()
-    req1.initialize = AsyncMock()
+    (req0, old0, _), (req1, _, new1) = _fake_req(), _fake_req()
+    req0._build_client.side_effect = RuntimeError("boom")
     bot.application = MagicMock()
     bot.application.bot._request = (req0, req1)
 
     asyncio.run(bot._rebuild_poll_httpx_clients(reset_no=1))
 
-    req1.shutdown.assert_awaited_once()
-    req1.initialize.assert_awaited_once()
+    assert req0._client is old0
+    assert req1._client is new1
+
+
+# --- getUpdates heartbeat watchdog -----------------------------------------
+
+def _bot_with_heartbeat(stale_seconds):
+    bot = make_bot()
+    hb = MagicMock()
+    hb.seconds_since_success.return_value = stale_seconds
+    hb.consecutive_failures = 7
+    bot.poll_heartbeat = hb
+    return bot
+
+
+def test_heartbeat_healthy_does_nothing_even_after_long_idle():
+    """Regression: no user messages for an hour on a healthy connection must
+    NOT trigger any restart (old idle watchdog restarted quiet bots)."""
+    bot = _bot_with_heartbeat(stale_seconds=5)
+    bot.last_update_time = FakeTime.value - 3600
+    with patch.object(bot, "_rebuild_poll_httpx_clients", new=AsyncMock()) as rb,          patch.object(main_mod, "os") as mock_os,          patch.object(main_mod, "health_checker") as mock_hc:
+        asyncio.run(bot._check_poll_heartbeat())
+    rb.assert_not_awaited()
+    mock_os._exit.assert_not_called()
+    mock_hc.set_recovery_in_progress.assert_not_called()
+
+
+def test_heartbeat_stale_rebuilds_getupdates_client_once():
+    bot = _bot_with_heartbeat(stale_seconds=95)
+    with patch.object(bot, "_rebuild_poll_httpx_clients", new=AsyncMock()) as rb,          patch.object(main_mod, "os") as mock_os,          patch.object(main_mod, "health_checker") as mock_hc:
+        asyncio.run(bot._check_poll_heartbeat())
+        asyncio.run(bot._check_poll_heartbeat())  # next tick, still stale <180
+    rb.assert_awaited_once_with(reset_no=0, indices=(0,))
+    mock_os._exit.assert_not_called()
+    mock_hc.set_recovery_in_progress.assert_called_once()
+    assert "getUpdates stale 95s" in mock_hc.set_recovery_in_progress.call_args[0][0]
+
+
+def test_heartbeat_still_stale_after_rebuild_exits():
+    bot = _bot_with_heartbeat(stale_seconds=95)
+    with patch.object(bot, "_rebuild_poll_httpx_clients", new=AsyncMock()),          patch.object(main_mod, "os") as mock_os,          patch.object(main_mod, "health_checker") as mock_hc:
+        asyncio.run(bot._check_poll_heartbeat())
+        bot.poll_heartbeat.seconds_since_success.return_value = 185
+        asyncio.run(bot._check_poll_heartbeat())
+    mock_os._exit.assert_called_once_with(1)
+    mock_hc.set_bot_alive.assert_called_once_with(False)
+
+
+def test_heartbeat_recovered_clears_flag_and_rearms():
+    bot = _bot_with_heartbeat(stale_seconds=95)
+    with patch.object(bot, "_rebuild_poll_httpx_clients", new=AsyncMock()) as rb,          patch.object(main_mod, "os"),          patch.object(main_mod, "health_checker") as mock_hc:
+        asyncio.run(bot._check_poll_heartbeat())
+        bot.poll_heartbeat.seconds_since_success.return_value = 3
+        asyncio.run(bot._check_poll_heartbeat())
+        mock_hc.clear_recovery.assert_called()
+        assert bot._poll_stale_rebuilt is False
+        # a later wedge gets a fresh rebuild
+        bot.poll_heartbeat.seconds_since_success.return_value = 100
+        asyncio.run(bot._check_poll_heartbeat())
+    assert rb.await_count == 2
 
 
 def test_callback_is_sync_and_swallows_exceptions():

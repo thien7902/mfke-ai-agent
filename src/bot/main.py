@@ -31,6 +31,7 @@ from src.bot.commands.send_file import SendFileCommand
 from src.bot.commands.oncall_command import OncallCommand
 from src.bot.handlers.privilege_handler import PrivilegeHandler
 from src.bot.utils import file_sender
+from src.bot.utils.poll_heartbeat import PollHeartbeatRequest, tcp_keepalive_socket_options
 
 # Configure structlog
 structlog.configure(
@@ -96,6 +97,11 @@ POOL_WEDGE_ERRORS = (
 # (during which the user sees the bot as dead).
 POOL_WEDGE_THRESHOLD = 1
 POOL_WEDGE_WINDOW_SECONDS = 60.0
+
+# > getUpdates read_timeout (30) + long-poll timeout (10): an in-flight request
+# on a swapped-out client finishes via its own timeout before we close it.
+OLD_HTTPX_CLIENT_GRACE_SECONDS = 60
+POLL_HEARTBEAT_CHECK_SECONDS = 15
 
 
 def _log_poll_recovery_task_failure(task: "asyncio.Task") -> None:
@@ -191,7 +197,9 @@ class TelegramBot:
         # Ungated instantiation — start() is the gate. See JiraOncallService.
         self.jira_oncall_service: JiraOncallService = JiraOncallService()
         self.last_update_time: float = 0  # Track last received update
-        self.polling_restarts: int = 0    # Consecutive in-place restarts with no updates since
+        self.poll_heartbeat: PollHeartbeatRequest | None = None
+        self._poll_stale_rebuilt: bool = False
+        self._old_client_close_tasks: set[asyncio.Task] = set()
         # Fast polling-recovery state (see config.poll_recovery_*): consecutive
         # getUpdates failure timestamps + how many httpx-pool resets we've done
         # since the last real update. A successful update clears both.
@@ -317,9 +325,21 @@ class TelegramBot:
         # start_polling timeouts below only cover getUpdates, not bot API sends, so raise
         # the general request's timeouts and pool size here to avoid telegram.error.TimedOut
         # ("Timed out") on long/concurrent responses.
+        # getUpdates gets its own client: PTB's default pool_size=1/pool_timeout=1s
+        # means one leaked connection wedges polling forever. read_timeout is on top
+        # of the long-poll timeout (PTB adds them).
+        self.poll_heartbeat = PollHeartbeatRequest(
+            connection_pool_size=config.poll_updates_pool_size,
+            read_timeout=30,
+            write_timeout=30,
+            connect_timeout=15,
+            pool_timeout=10,
+            socket_options=tcp_keepalive_socket_options() or None,
+        )
         self.application = (
             Application.builder()
             .token(config.telegram_bot_token)
+            .get_updates_request(self.poll_heartbeat)
             .concurrent_updates(True)  # Enable concurrent update processing
             .connection_pool_size(8)  # Multiple concurrent bot API requests
             .read_timeout(60)  # Large send_message payloads can exceed the 5s default
@@ -465,10 +485,6 @@ class TelegramBot:
         """Track when we receive updates to detect silent connection failures."""
         import time
         self.last_update_time = time.time()
-        # A real update arrived — the polling connection (and any previous in-place
-        # restart) worked. Clear the consecutive-restart counter so the watchdog
-        # starts fresh if polling sticks again later.
-        self.polling_restarts = 0
         # Fast-recovery state: connectivity is proven good again.
         self._poll_error_times.clear()
         self._poll_pool_resets = 0
@@ -540,39 +556,86 @@ class TelegramBot:
             )
             await self._rebuild_poll_httpx_clients(reset_no)
 
-    async def _rebuild_poll_httpx_clients(self, reset_no: int) -> None:
-        """Force-fresh TCP/TLS connections for both PTB request objects.
+    async def _rebuild_poll_httpx_clients(self, reset_no: int, indices=None) -> None:
+        """Force-fresh TCP/TLS connections for PTB's request objects
+        (_request[0] = getUpdates, _request[1] = everything else).
 
-        PTB's Bot holds two HTTPXRequest instances: _request[0] for getUpdates
-        (pool size 1) and _request[1] for everything else. shutdown() closes
-        the underlying httpx.AsyncClient; the next request calls initialize()
-        which rebuilds it because is_closed is now True. The polling task and
-        the network_retry_loop state machine stay untouched — we only swap the
-        transport underneath them, avoiding the stop/start_polling edge cases
-        (PTB suppresses PoolTimeout from its internal cleanup, and
-        start_polling returns normally even when polling can't reach Telegram).
+        The new httpx client is swapped in BEFORE the old one is closed:
+        shutdown()+initialize() leaves a window where the polling task hits
+        RuntimeError("not initialized"), which network_retry_loop does not
+        catch — it would kill polling outright. The old client is closed after
+        a grace period so any in-flight request on it ends via its own timeout
+        (TimedOut → retried on the new client). The polling task itself is
+        untouched, avoiding the stop/start_polling edge cases.
         """
         bot = self.application.bot
         rebuilt = 0
         for idx, req in enumerate(bot._request):
+            if indices is not None and idx not in indices:
+                continue
             try:
-                await req.shutdown()
-                await req.initialize()
+                old_client = req._client
+                req._client = req._build_client()
                 rebuilt += 1
             except Exception as e:
-                # A half-closed client still gets rebuilt by initialize() on
-                # next use; log and continue with the other request object.
                 logger.warning(
                     "poll_httpx_client_rebuild_failed",
                     request_index=idx,
                     error=str(e),
                     error_type=type(e).__name__,
                 )
+                continue
+            task = asyncio.create_task(self._close_old_httpx_client(old_client, idx))
+            self._old_client_close_tasks.add(task)
+            task.add_done_callback(self._old_client_close_tasks.discard)
         logger.info(
             "poll_httpx_clients_rebuilt",
             rebuilt=rebuilt,
             reset_number=reset_no,
         )
+
+    async def _close_old_httpx_client(self, client, idx: int) -> None:
+        await asyncio.sleep(OLD_HTTPX_CLIENT_GRACE_SECONDS)
+        try:
+            await client.aclose()
+        except Exception as e:
+            logger.debug("old_httpx_client_close_failed", request_index=idx, error=str(e))
+
+    async def _check_poll_heartbeat(self) -> None:
+        """Recover from a silent getUpdates wedge, measured from the last
+        successful getUpdates HTTP response (independent of user traffic)."""
+        hb = self.poll_heartbeat
+        if hb is None:
+            return
+        stale = hb.seconds_since_success()
+
+        if stale < config.poll_stale_rebuild_seconds:
+            if self._poll_stale_rebuilt:
+                logger.info("poll_heartbeat_recovered", stale_seconds=round(stale, 1))
+            self._poll_stale_rebuilt = False
+            health_checker.clear_recovery()
+            return
+
+        if stale >= config.poll_stale_exit_seconds:
+            logger.error(
+                "getUpdates stale after in-place rebuild - exiting for container restart",
+                stale_seconds=round(stale, 1),
+                consecutive_failures=hb.consecutive_failures,
+            )
+            health_checker.set_bot_alive(False)
+            os._exit(1)
+
+        if not self._poll_stale_rebuilt:
+            self._poll_stale_rebuilt = True
+            logger.warning(
+                "getUpdates stale - rebuilding poll client",
+                stale_seconds=round(stale, 1),
+                consecutive_failures=hb.consecutive_failures,
+            )
+            health_checker.set_recovery_in_progress(
+                f"getUpdates stale {int(stale)}s - rebuilding poll client"
+            )
+            await self._rebuild_poll_httpx_clients(reset_no=0, indices=(0,))
 
     def _polling_error_callback(self, exc: BaseException) -> None:
         """error_callback for updater.start_polling. PTB requires an ordinary
@@ -768,9 +831,15 @@ async def main():
         bot.last_update_time = time.time()  # Initialize
 
         while True:
-            await asyncio.sleep(60)  # Check every minute
+            await asyncio.sleep(POLL_HEARTBEAT_CHECK_SECONDS)
 
-            # Periodic connection health check
+            # Silent getUpdates wedges (TimedOut/PoolTimeout loops) never reach
+            # error_callback or INFO logs; the transport heartbeat is the signal.
+            try:
+                await bot._check_poll_heartbeat()
+            except Exception as e:
+                logger.error("poll_heartbeat_check_failed", error=str(e))
+
             current_time = asyncio.get_event_loop().time()
             if current_time - last_health_check >= 300:  # Every 5 minutes
                 try:
@@ -781,62 +850,6 @@ async def main():
                     logger.error("MongoDB connection lost, reconnecting", error=str(e))
                     MongoDB.close()
                     MongoDB.get_database()  # Reconnect
-
-                # Check if Telegram polling is stuck (no updates for N minutes).
-                # This detects silent connection failures.
-                #
-                # Three-tier recovery (30 / 60 / 90 min):
-                #   30 min → in-place restart (attempt #1)
-                #   60 min → in-place restart (attempt #2; restart #1 didn't help)
-                #   90 min → exit process so Docker's `restart: unless-stopped` starts a
-                #            fresh container with fresh httpx/TCP connections
-                #
-                # We can't rely on exceptions from `stop()`/`start_polling()` to detect a
-                # failed restart: PTB suppresses the `PoolTimeout` from its internal
-                # `_get_updates_cleanup` during `stop()`, and `start_polling()` returns
-                # normally even when the resulting polling task can't reach Telegram.
-                # "No updates arrived since the last restart" is the only reliable signal.
-                # `polling_restarts` is reset to 0 in `_update_tracker` when a real update
-                # arrives, confirming the restart worked.
-                time_since_update = time.time() - bot.last_update_time
-                if time_since_update >= 5400:  # 90 minutes — two restarts already failed
-                    logger.error(
-                        "No Telegram updates for 90+ minutes - exiting for container restart",
-                        minutes_idle=time_since_update / 60,
-                        consecutive_restarts=bot.polling_restarts,
-                    )
-                    raise SystemExit(1)
-                elif time_since_update >= 1800:  # 30+ minutes — try in-place restart
-                    bot.polling_restarts += 1
-                    logger.warning(
-                        "No Telegram updates received for 30+ minutes - restarting polling",
-                        minutes_idle=time_since_update / 60,
-                        attempt=bot.polling_restarts,
-                    )
-                    health_checker.set_recovery_in_progress(
-                        f"idle watchdog - in-place polling restart #{bot.polling_restarts}"
-                    )
-                    try:
-                        await bot.application.updater.stop()
-                        await asyncio.sleep(2)
-                        await bot.application.updater.start_polling(
-                            allowed_updates=Update.ALL_TYPES,
-                            drop_pending_updates=False,  # Keep backlog — don't lose user messages
-                            error_callback=bot._polling_error_callback,
-                        )
-                        logger.info("Telegram polling restarted successfully")
-                        # NOTE: do NOT reset last_update_time here. If the restart worked,
-                        # _update_tracker will update it when the next real update arrives,
-                        # and _update_tracker resets polling_restarts to 0 at the same time.
-                        # If the restart failed, last_update_time stays stale and the next
-                        # watchdog trip will either restart again (at 60 min) or exit (at 90).
-                    except Exception as restart_error:
-                        logger.error(
-                            "Failed to restart polling - exiting for container restart",
-                            error=str(restart_error)
-                        )
-                        raise SystemExit(1)
-
                 last_health_check = current_time
 
     except KeyboardInterrupt:

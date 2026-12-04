@@ -1,7 +1,7 @@
 """Unit tests for the health-probe recovery-in-progress signal.
 
 When automatic polling recovery runs (tier-1 httpx rebuild after an error
-storm, or the idle-watchdog in-place polling restart), /health /live /ready
+storm, or the getUpdates heartbeat rebuild), /health /live /ready
 expose `recovering: true` + `recovery_reason` so ops can see WHY the bot is
 quiet without reading container logs. Status codes stay 200 while bot_alive
 is still True — recovery can succeed, unlike a fatal exit.
@@ -42,7 +42,6 @@ async def test_live_shows_recovering_during_tier1_rebuild():
     """_note_polling_error sets the flag before rebuilding httpx clients."""
     bot = main_mod.TelegramBot.__new__(main_mod.TelegramBot)
     bot.last_update_time = 0
-    bot.polling_restarts = 0
     bot._poll_error_times = []
     bot._poll_pool_resets = 0
     bot._poll_recovery_lock = asyncio.Lock()
@@ -63,11 +62,10 @@ async def test_update_tracker_clears_recovery():
     """A real update arriving clears the recovering flag."""
     bot = main_mod.TelegramBot.__new__(main_mod.TelegramBot)
     bot.last_update_time = 0
-    bot.polling_restarts = 0
     bot._poll_error_times = []
     bot._poll_pool_resets = 0
 
-    health_checker.set_recovery_in_progress("idle watchdog - polling restart #1")
+    health_checker.set_recovery_in_progress("getUpdates stale 95s - rebuilding poll client")
     await bot._update_tracker(MagicMock(), None)
 
     body = await _json_of(health_checker.liveness_handler)
