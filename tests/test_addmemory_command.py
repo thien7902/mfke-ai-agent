@@ -205,7 +205,7 @@ async def test_addmemory_chunks_large_input_along_headers():
         assert svc.add_episode.await_count >= 2
         # All chunks should be under the soft cap.
         for call in svc.add_episode.call_args_list:
-            assert len(call.kwargs["text"]) <= 6000
+            assert len(call.kwargs["text"]) <= 2000
 
 
 @pytest.mark.asyncio

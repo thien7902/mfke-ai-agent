@@ -38,9 +38,18 @@ logger = structlog.get_logger(__name__)
 # Graphiti's AnthropicClient extracts entities per-episode — a 25 KB blob
 # produces a huge extraction response and tends to hit LLM timeout / context
 # limits. Chunking keeps each episode compact and improves search quality.
-_CHUNK_THRESHOLD = 4000
+#
+# Sizes are tuned against the production network path, not just the LLM: the
+# bot's gateway traffic traverses an HTTP proxy that silently kills any
+# connection idle >~2-3 min (httpcore.RemoteProtocolError "Server disconnected
+# without sending a response" — see v2.5.13). Reasoning models think for a
+# while before emitting the first response byte, and that silent think time
+# scales with prompt complexity; a 5.4KB chunk made Nemotron think past the
+# proxy cutoff. ~2KB chunks stay well inside it. If NO_PROXY/bypass is ever
+# configured for the LLM gateway, these can be raised again.
+_CHUNK_THRESHOLD = 1500
 # Soft cap on chunk size — split paragraphs/lines if a single section exceeds it.
-_CHUNK_SOFT_CAP = 6000
+_CHUNK_SOFT_CAP = 2000
 # Minimum chunk size — we'd rather merge tiny sections than produce 50 episodes.
 _CHUNK_MIN = 400
 
