@@ -122,6 +122,13 @@ class Config:
     # (aiteamvn/vietnamese-embedding) — produces 1024-dim vectors.
     graphiti_embedding_model: str = "Vietnamese_Embedding"
     graphiti_embedding_dim: int = 1024
+    # Structured-output mode for Graphiti's OpenAIGenericClient. Default
+    # 'json_schema' sends response_format={type: json_schema, ...} on every
+    # extraction call; OpenAI-compatible gateways that don't support native
+    # json_schema return EMPTY content → EmptyResponseError on /addmemory.
+    # 'json_object' (loose JSON mode) injects the schema into the prompt
+    # instead and only requires the gateway to honor response_format json_object.
+    graphiti_structured_output_mode: str = "json_schema"
 
     # Cluster health probe. When enabled, the bot spawns a background
     # asyncio task that probes every kubeconfig in `cluster_probe_kubeconfig_dir`
@@ -317,6 +324,7 @@ def load_config() -> Config:
         graphiti_group_id=os.getenv("GRAPHITI_GROUP_ID", "global"),
         graphiti_embedding_model=os.getenv("GRAPHITI_EMBEDDING_MODEL", "Vietnamese_Embedding"),
         graphiti_embedding_dim=int(os.getenv("GRAPHITI_EMBEDDING_DIM", "1024")),
+        graphiti_structured_output_mode=os.getenv("GRAPHITI_STRUCTURED_OUTPUT_MODE", "json_schema"),
         cluster_probe_enabled=os.getenv("CLUSTER_PROBE_ENABLED", "").lower() in ("1", "true", "yes", "on"),
         cluster_probe_kubeconfig_dir=os.getenv("CLUSTER_PROBE_KUBECONFIG_DIR", "/root/kubeconfig"),
         cluster_probe_chat_id=int(os.getenv("CLUSTER_PROBE_CHAT_ID")) if os.getenv("CLUSTER_PROBE_CHAT_ID") else None,

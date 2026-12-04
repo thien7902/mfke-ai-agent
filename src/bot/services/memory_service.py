@@ -158,6 +158,7 @@ class MemoryService:
                 logger.info("memory_init_step",
                             step="build_llm",
                             model=llm_model or "OpenAI default",
+                            structured_output_mode=bot_config.graphiti_structured_output_mode,
                             has_openai_key=bool(os.environ.get("OPENAI_API_KEY")),
                             openai_base=os.environ.get("OPENAI_API_BASE", "<unset>"))
                 llm_config = LLMConfig(
@@ -165,7 +166,10 @@ class MemoryService:
                     base_url=os.environ.get("OPENAI_API_BASE"),
                     model=llm_model or None,
                 )
-                llm_client = OpenAIGenericClient(config=llm_config)
+                llm_client = OpenAIGenericClient(
+                    config=llm_config,
+                    structured_output_mode=bot_config.graphiti_structured_output_mode,
+                )
 
                 logger.info("memory_init_step",
                             step="build_embedder",

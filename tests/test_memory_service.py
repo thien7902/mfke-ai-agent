@@ -255,3 +255,50 @@ def test_build_embedder_uses_config_defaults():
         assert seen["config"]["embedding_dim"] == 1024
         assert seen["config"]["api_key"] == "sk-test"
         assert seen["config"]["base_url"] == "https://embed.test/v1"
+
+
+@pytest.mark.asyncio
+async def test_openai_generic_client_gets_structured_output_mode():
+    """OpenAIGenericClient is constructed with the configured structured-output
+    mode — gateways without native json_schema support return empty responses
+    and /addmemory fails with EmptyResponseError; GRAPHITI_STRUCTURED_OUTPUT_MODE
+    =json_object switches to prompt-injected schema."""
+    with patch("src.bot.services.memory_service.bot_config") as cfg:
+        cfg.graphiti_memory_enabled = True
+        cfg.graphiti_falkor_mode = "server"
+        cfg.graphiti_structured_output_mode = "json_object"
+
+        svc = MemoryService()
+
+        captured = {}
+
+        class FakeClient:
+            def __init__(self, config=None, structured_output_mode=None):
+                captured["mode"] = structured_output_mode
+
+        class FakeGraphiti:
+            def __init__(self, graph_driver=None, llm_client=None, embedder=None):
+                captured["llm_client"] = llm_client
+
+            async def build_indices_and_constraints(self):
+                pass
+
+        fake_driver = object()
+
+        def fake_build_driver(FalkorDriver):
+            return fake_driver
+
+        with patch("src.bot.services.memory_service._import_graphiti") as imp, \
+             patch.object(svc, "_build_driver", side_effect=fake_build_driver), \
+             patch.object(svc, "_build_embedder", return_value=object()):
+            imp.return_value = {
+                "Graphiti": FakeGraphiti,
+                "FalkorDriver": MagicMock(),
+                "OpenAIGenericClient": FakeClient,
+                "OpenAIEmbedder": MagicMock(),
+                "OpenAIEmbedderConfig": MagicMock(),
+                "LLMConfig": MagicMock(),
+            }
+            await svc._initialize_on_loop()
+
+    assert captured["mode"] == "json_object"
