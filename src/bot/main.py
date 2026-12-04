@@ -94,6 +94,20 @@ POOL_WEDGE_THRESHOLD = 1
 POOL_WEDGE_WINDOW_SECONDS = 60.0
 
 
+def _log_poll_recovery_task_failure(task: "asyncio.Task") -> None:
+    """Done-callback for the polling-recovery task. PTB's error_callback must
+    not raise, and exceptions inside a fire-and-forget task are otherwise
+    swallowed — log them instead so escalation failures stay visible."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error(
+            "polling_recovery_task_failed",
+            error=f"{type(exc).__name__}: {exc}",
+        )
+
+
 class FatalPollingDetector(logging.Handler):
     """Exit the process when PTB logs a fatal polling error.
 
@@ -534,15 +548,23 @@ class TelegramBot:
             reset_number=reset_no,
         )
 
-    async def _polling_error_callback(self, exc: BaseException) -> None:
-        """error_callback for updater.start_polling. Must not raise (PTB
-        aborts the retry loop if it does) — everything runs inside
-        _note_polling_error with its own exception handling."""
+    def _polling_error_callback(self, exc: BaseException) -> None:
+        """error_callback for updater.start_polling. PTB requires an ordinary
+        (sync) function — a coroutine function raises TypeError at
+        start_polling — and it must not raise either (PTB aborts the retry
+        loop if it does). Schedule the async escalation on the running loop;
+        a dropped scheduling (no running loop) is logged and skipped."""
         try:
-            await self._note_polling_error(exc)
-        except Exception as e:
-            logger.error("polling_error_callback_failed", error=str(e),
-                         error_type=type(e).__name__)
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            logger.error(
+                "polling_error_callback_no_running_loop",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return
+        task = loop.create_task(self._note_polling_error(exc))
+        # Surface escalation failures without aborting PTB's retry loop.
+        task.add_done_callback(_log_poll_recovery_task_failure)
 
     async def _error_handler(self, update: object, context: "ContextTypes.DEFAULT_TYPE"):
         """Global error handler with connection recovery."""

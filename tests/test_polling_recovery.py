@@ -169,13 +169,28 @@ def test_rebuild_continues_when_one_client_fails():
     req1.initialize.assert_awaited_once()
 
 
-def test_callback_swallows_exceptions():
-    """error_callback must never raise — PTB aborts the retry loop if it does."""
+def test_callback_is_sync_and_swallows_exceptions():
+    """error_callback must be an ordinary function (PTB raises TypeError on a
+    coroutine function at start_polling) and must never raise — PTB aborts
+    the retry loop if it does. The async escalation is scheduled on the
+    running loop; a failing _note_polling_error is logged via done-callback,
+    not raised."""
     bot = make_bot()
+    assert not asyncio.iscoroutinefunction(bot._polling_error_callback)
+
     with patch.object(bot, "_note_polling_error",
                       new=AsyncMock(side_effect=RuntimeError("boom"))):
-        # Should not raise
-        asyncio.run(bot._polling_error_callback(RuntimeError("502")))
+        # Should not raise; failure surfaces via task done-callback
+        bot._polling_error_callback(RuntimeError("502"))
+        # Let the scheduled task run to completion so its done-callback fires
+        # (the RuntimeError("boom") is logged, not raised).
+        asyncio.get_event_loop_policy()
+        asyncio.run(_drain_pending_tasks())
+
+
+async def _drain_pending_tasks():
+    """Yield control so tasks scheduled on the running loop complete."""
+    await asyncio.sleep(0.05)
 
 
 def test_recovery_lock_prevents_double_reset():
