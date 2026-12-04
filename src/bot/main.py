@@ -156,6 +156,12 @@ class TelegramBot:
         self.jira_oncall_service: JiraOncallService = JiraOncallService()
         self.last_update_time: float = 0  # Track last received update
         self.polling_restarts: int = 0    # Consecutive in-place restarts with no updates since
+        # Fast polling-recovery state (see config.poll_recovery_*): consecutive
+        # getUpdates failure timestamps + how many httpx-pool resets we've done
+        # since the last real update. A successful update clears both.
+        self._poll_error_times: list[float] = []
+        self._poll_pool_resets: int = 0
+        self._poll_recovery_lock = asyncio.Lock()
 
     async def initialize(self):
         """Initialize all services and the Telegram application."""
@@ -427,6 +433,116 @@ class TelegramBot:
         # restart) worked. Clear the consecutive-restart counter so the watchdog
         # starts fresh if polling sticks again later.
         self.polling_restarts = 0
+        # Fast-recovery state: connectivity is proven good again.
+        self._poll_error_times.clear()
+        self._poll_pool_resets = 0
+
+    async def _note_polling_error(self, exc: BaseException) -> None:
+        """Record a getUpdates failure and escalate when the storm persists.
+
+        Called from the PTB polling error callback for every getUpdates
+        exception (502 Bad Gateway, RemoteProtocolError, ...). PTB itself
+        retries forever with backoff, but its retries reuse the same httpx
+        connection pool — when the pool or the route is wedged, only fresh
+        connections help. Tier 1 rebuilds the httpx clients in place; tier 2
+        exits so Docker starts a clean container (same as a manual restart).
+        """
+        import time
+        now = time.time()
+        self._poll_error_times = [
+            t for t in self._poll_error_times
+            if now - t <= config.poll_recovery_fail_window_seconds
+        ]
+        self._poll_error_times.append(now)
+
+        # Not enough signal yet — PTB's own retry loop may ride out a blip.
+        if len(self._poll_error_times) < 2:
+            return
+        span = self._poll_error_times[-1] - self._poll_error_times[0]
+        if span < config.poll_recovery_fail_window_seconds:
+            return
+
+        async with self._poll_recovery_lock:
+            # Re-check under the lock: a concurrent reset may have just
+            # cleared the window (e.g. error callback storm while tier 1
+            # rebuilds the client).
+            now = time.time()
+            self._poll_error_times = [
+                t for t in self._poll_error_times
+                if now - t <= config.poll_recovery_fail_window_seconds
+            ]
+            span = (
+                self._poll_error_times[-1] - self._poll_error_times[0]
+                if len(self._poll_error_times) >= 2 else 0
+            )
+            if span < config.poll_recovery_fail_window_seconds:
+                return
+
+            if self._poll_pool_resets >= config.poll_recovery_max_resets:
+                logger.error(
+                    "polling_still_failing_after_pool_resets - exiting for container restart",
+                    resets=self._poll_pool_resets,
+                    consecutive_errors=len(self._poll_error_times),
+                    last_error=f"{type(exc).__name__}: {exc}",
+                )
+                health_checker.set_bot_alive(False)
+                os._exit(1)
+
+            self._poll_pool_resets += 1
+            reset_no = self._poll_pool_resets
+            logger.warning(
+                "polling_error_storm - rebuilding httpx clients in place",
+                reset_number=reset_no,
+                max_resets=config.poll_recovery_max_resets,
+                consecutive_errors=len(self._poll_error_times),
+                last_error=f"{type(exc).__name__}: {exc}",
+            )
+            self._poll_error_times.clear()
+            await self._rebuild_poll_httpx_clients(reset_no)
+
+    async def _rebuild_poll_httpx_clients(self, reset_no: int) -> None:
+        """Force-fresh TCP/TLS connections for both PTB request objects.
+
+        PTB's Bot holds two HTTPXRequest instances: _request[0] for getUpdates
+        (pool size 1) and _request[1] for everything else. shutdown() closes
+        the underlying httpx.AsyncClient; the next request calls initialize()
+        which rebuilds it because is_closed is now True. The polling task and
+        the network_retry_loop state machine stay untouched — we only swap the
+        transport underneath them, avoiding the stop/start_polling edge cases
+        (PTB suppresses PoolTimeout from its internal cleanup, and
+        start_polling returns normally even when polling can't reach Telegram).
+        """
+        bot = self.application.bot
+        rebuilt = 0
+        for idx, req in enumerate(bot._request):
+            try:
+                await req.shutdown()
+                await req.initialize()
+                rebuilt += 1
+            except Exception as e:
+                # A half-closed client still gets rebuilt by initialize() on
+                # next use; log and continue with the other request object.
+                logger.warning(
+                    "poll_httpx_client_rebuild_failed",
+                    request_index=idx,
+                    error=str(e),
+                    error_type=type(e).__name__,
+                )
+        logger.info(
+            "poll_httpx_clients_rebuilt",
+            rebuilt=rebuilt,
+            reset_number=reset_no,
+        )
+
+    async def _polling_error_callback(self, exc: BaseException) -> None:
+        """error_callback for updater.start_polling. Must not raise (PTB
+        aborts the retry loop if it does) — everything runs inside
+        _note_polling_error with its own exception handling."""
+        try:
+            await self._note_polling_error(exc)
+        except Exception as e:
+            logger.error("polling_error_callback_failed", error=str(e),
+                         error_type=type(e).__name__)
 
     async def _error_handler(self, update: object, context: "ContextTypes.DEFAULT_TYPE"):
         """Global error handler with connection recovery."""
@@ -461,6 +577,10 @@ class TelegramBot:
         await self.application.updater.start_polling(
             allowed_updates=Update.ALL_TYPES,
             drop_pending_updates=True,  # Clear any pending updates from other instances
+            # Fast polling recovery: PTB calls this for every getUpdates
+            # exception. _note_polling_error escalates to in-place httpx pool
+            # rebuild and then container exit when the storm persists.
+            error_callback=self._polling_error_callback,
         )
         health_checker.set_bot_alive(True)
         logger.info("Bot started successfully")
@@ -651,6 +771,7 @@ async def main():
                         await bot.application.updater.start_polling(
                             allowed_updates=Update.ALL_TYPES,
                             drop_pending_updates=False,  # Keep backlog — don't lose user messages
+                            error_callback=bot._polling_error_callback,
                         )
                         logger.info("Telegram polling restarted successfully")
                         # NOTE: do NOT reset last_update_time here. If the restart worked,

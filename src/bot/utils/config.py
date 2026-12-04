@@ -46,6 +46,20 @@ class Config:
     # while a lone file still dispatches quickly.
     file_batch_quiet_period_seconds: float = 3.0
 
+    # Fast polling recovery. Telegram-side 502/disconnect storms (Bad Gateway,
+    # "Server disconnected") can wedge getUpdates for long stretches; a manual
+    # container restart fixes it, so we automate that escalation:
+    #   - Tier 1: after POLL_RECOVERY_FAIL_WINDOW seconds of consecutive
+    #     getUpdates errors, rebuild the polling httpx client in place
+    #     (shutdown + initialize — new TCP/TLS connections, same process).
+    #   - Tier 2: after POLL_RECOVERY_MAX_RESETS tier-1 resets without a
+    #     single successful update, exit the process so Docker restarts the
+    #     container (proven to clear the wedge).
+    # The 30/60/90-min idle watchdog below stays as a backstop for silent
+    # failures that produce no exceptions at all.
+    poll_recovery_fail_window_seconds: int = 180
+    poll_recovery_max_resets: int = 2
+
     # File uploads: max extracted text fed to Holmes, tmp dir for downloads,
     # and an optional vision model name (same provider as main LLM) used as
     # a pre-step for image uploads. When unset, images fall back to OCR only.
@@ -283,6 +297,8 @@ def load_config() -> Config:
         message_batch_max_wait_seconds=int(os.getenv("MESSAGE_BATCH_MAX_WAIT_SECONDS", "30")),
         message_batch_max_messages=int(os.getenv("MESSAGE_BATCH_MAX_MESSAGES", "20")),
         file_batch_quiet_period_seconds=float(os.getenv("FILE_BATCH_QUIET_PERIOD_SECONDS", "3")),
+        poll_recovery_fail_window_seconds=int(os.getenv("POLL_RECOVERY_FAIL_WINDOW_SECONDS", "180")),
+        poll_recovery_max_resets=int(os.getenv("POLL_RECOVERY_MAX_RESETS", "2")),
         file_upload_max_text_bytes=int(os.getenv("FILE_UPLOAD_MAX_TEXT_BYTES", str(10 * 1024 * 1024))),
         file_upload_tmp_dir=os.getenv("FILE_UPLOAD_TMP_DIR", "/tmp/bot_uploads"),
         vision_model=os.getenv("VISION_MODEL") or "Qwen3.8-27B",
