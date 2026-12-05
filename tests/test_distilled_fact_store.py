@@ -613,3 +613,103 @@ def test_add_seeds_last_referenced_at_equal_created_at():
     assert "last_referenced_at" in inserted
     assert inserted["last_referenced_at"] == inserted["created_at"]
 
+
+
+def test_dedup_matches_python_semantics_with_numpy():
+    """Numpy-vectorized dedup keeps the same facts as the greedy rule:
+    newest wins on collision, orthogonal facts pass through, facts without
+    embeddings are kept un-compared."""
+    facts = [
+        {"text": "old", "embedding": [1.0, 0.0, 0.0], "created_at": 1},
+        {"text": "newest", "embedding": [1.0, 0.0, 0.0], "created_at": 3},
+        {"text": "orthogonal", "embedding": [0.0, 1.0, 0.0], "created_at": 2},
+        {"text": "no vector", "created_at": 4},
+    ]
+    # One missing slot (the "no vector" fact) — embedder returns a vector
+    # for it (real behavior); it ends up orthogonal to everything.
+    with patch("src.bot.services.embedder.embed_chunks", return_value=[[0.0, 0.0, 1.0]]):
+        out = dfs_mod._dedup_facts_by_cosine(facts, 0.92)
+    texts = [f["text"] for f in out]
+    assert texts == ["newest", "orthogonal", "no vector"]
+
+
+def test_dedup_numpy_preserves_order_for_older_first_output():
+    """Output must stay in ascending created_at order (the inject path
+    relies on it for newest-wins scoring)."""
+    facts = [
+        {"text": "a", "embedding": [1.0, 0.0], "created_at": 1},
+        {"text": "b", "embedding": [0.0, 1.0], "created_at": 2},
+        {"text": "c", "embedding": [1.0, 1.0], "created_at": 3},
+    ]
+    out = dfs_mod._dedup_facts_by_cosine(facts, 0.99)
+    assert [f["text"] for f in out] == ["a", "b", "c"]
+
+
+def test_search_reuses_cached_snapshot_across_calls():
+    """Second search with unchanged DB state must NOT re-run the Mongo
+    fetch+dedup — the 28s-per-call prod cost came from that."""
+    facts = MagicMock()
+    runs = MagicMock()
+    runs.find.return_value = [{"latest_run_id": "r1"}]
+    cursor = MagicMock()
+    cursor.sort.return_value = iter([
+        {"text": "OOM fact", "embedding": [1.0, 0.0],
+         "source_run_id": "r1", "source_topic_id": 5, "source_chat_id": 1,
+         "created_at": datetime.datetime(2026, 1, 1)},
+    ])
+    facts.find.return_value = cursor
+    facts.find_one.return_value = {"created_at": datetime.datetime(2026, 1, 1)}
+    facts.count_documents.return_value = 1
+    store = _store_with(facts=facts, runs=runs)
+    with patch.object(dfs_mod.bot_config, "distilled_dedup_cosine", 0.0), \
+         patch("src.bot.services.embedder.embed_text", return_value=[1.0, 0.0]):
+        store.search("q1", k=5)
+        assert facts.find.call_count == 1  # fingerprint find_one + fetch = 1 find
+        store.search("q2", k=5)
+        assert facts.find.call_count == 1  # cache hit — no second fetch
+    assert store._search_cache is not None
+
+
+def test_search_cache_invalidated_when_new_run_lands():
+    """A changed fingerprint (new consolidator run) must trigger a fresh
+    fetch on the next search."""
+    facts = MagicMock()
+    runs = MagicMock()
+    runs.find.return_value = [{"latest_run_id": "r1"}]
+    cursor = MagicMock()
+    cursor.sort.return_value = iter([
+        {"text": "f", "embedding": [1.0, 0.0],
+         "source_run_id": "r1", "source_topic_id": 5, "source_chat_id": 1,
+         "created_at": datetime.datetime(2026, 1, 1)},
+    ])
+    facts.find.return_value = cursor
+    facts.find_one.return_value = {"created_at": datetime.datetime(2026, 1, 1)}
+    facts.count_documents.return_value = 1
+    store = _store_with(facts=facts, runs=runs)
+    with patch.object(dfs_mod.bot_config, "distilled_dedup_cosine", 0.0), \
+         patch("src.bot.services.embedder.embed_text", return_value=[1.0, 0.0]):
+        store.search("q1", k=5)
+        # New run lands: count grows, fingerprint changes.
+        facts.count_documents.return_value = 2
+        store.search("q1", k=5)
+    assert facts.find.call_count == 2  # refetched
+
+
+def test_search_cache_cleared_by_record_run():
+    """record_run pokes the refresh thread AND clears the search cache
+    eagerly so no stale snapshot is served concurrently."""
+    store = _store_with()
+    runs = store._runs
+    runs.update_one.return_value = MagicMock()
+    store._search_cache = [{"text": "stale"}]
+    store._search_cache_fingerprint = (5, "x")
+    import asyncio
+    asyncio.run(store.record_run(1, 2, "run-x"))
+    assert store._search_cache is None
+    assert store._search_cache_fingerprint is None
+
+
+def test_search_fingerprint_returns_none_on_mongo_error():
+    store = _store_with()
+    store._runs.find.side_effect = Exception("mongo down")
+    assert store._search_fingerprint() is None

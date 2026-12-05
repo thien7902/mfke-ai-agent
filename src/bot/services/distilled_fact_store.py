@@ -105,13 +105,46 @@ def _dedup_facts_by_cosine(facts: List[dict], threshold: float) -> List[dict]:
             if vec:
                 vectors[idx] = vec
     # Greedy from newest (end of ascending list) to oldest.
-    kept: List[dict] = []
+    # Vectorized: cosine vs all kept vectors at once via a growing matrix.
+    # Pure-Python was O(N²×1024) scalar ops — measured ~28s for 1638 facts
+    # on prod; numpy matrix ops bring this under 100ms.
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+
+    if np is not None:
+        kept: List[dict] = []
+        kept_mat = np.empty((0, len(vectors[0]) if vectors[0] else 0), dtype="float32")
+        for i in range(len(facts) - 1, -1, -1):
+            v = vectors[i] if i < len(vectors) else []
+            if not v:
+                # No embedding for this fact — keep it (can't compare), do
+                # not block the dedup pass for the rest.
+                kept.append(facts[i])
+                continue
+            vec = np.asarray(v, dtype="float32")
+            norm = float(np.linalg.norm(vec))
+            if norm <= 0:
+                kept.append(facts[i])
+                continue
+            vec = vec / norm
+            if kept_mat.shape[0]:
+                sims = kept_mat @ vec
+                if float(sims.max()) >= threshold:
+                    continue
+            kept.append(facts[i])
+            kept_mat = np.vstack([kept_mat, vec.reshape(1, -1)])
+        # Reverse to preserve original ascending created_at order.
+        kept.reverse()
+        return kept
+
+    # Fallback: pure-Python path (numpy unavailable).
+    kept = []
     kept_vecs: List[List[float]] = []
     for i in range(len(facts) - 1, -1, -1):
         v = vectors[i] if i < len(vectors) else []
         if not v:
-            # No embedding for this fact — keep it (can't compare), do not
-            # block the dedup pass for the rest.
             kept.append(facts[i])
             kept_vecs.append([])
             continue
@@ -125,7 +158,6 @@ def _dedup_facts_by_cosine(facts: List[dict], threshold: float) -> List[dict]:
         if not dup:
             kept.append(facts[i])
             kept_vecs.append(v)
-    # Reverse to preserve original ascending created_at order in the output.
     kept.reverse()
     return kept
 
@@ -146,6 +178,12 @@ class DistilledFactStore:
         # (was O(N²×1024) Python pure — multi-second for ~1k facts).
         self._injectable_cache: List[dict] = []
         self._cache_lock = threading.Lock()
+        # Dedup snapshot reused by `search()` — the 28s-per-call dedup pass
+        # must not run on every search_memory invocation. Fingerprint is
+        # (fact_count, max created_at) of the latest-run facts; a new
+        # consolidator run changes it and invalidates the cache.
+        self._search_cache: Optional[List[dict]] = None
+        self._search_cache_fingerprint: Optional[tuple] = None
         # Signaling refresh thread — `record_run` pokes this to skip the
         # wait and rebuild the snapshot immediately after a new run lands.
         self._refresh_event = threading.Event()
@@ -841,6 +879,12 @@ class DistilledFactStore:
         # thread isn't running (the cache will refresh on its next tick
         # OR via the cold-start path on the next request).
         self._refresh_event.set()
+        # Invalidate the search-path dedup cache too — the fingerprint will
+        # change on the next search, but clear eagerly so a concurrent
+        # search can't serve the stale snapshot in the meantime.
+        with self._cache_lock:
+            self._search_cache = None
+            self._search_cache_fingerprint = None
 
     def get_last_distilled_count(self, chat_id: int, topic_id: int) -> int:
         """Return the persisted message-count checkpoint for this topic,
@@ -946,6 +990,34 @@ class DistilledFactStore:
         budget = self._compute_token_budget(len(matched_kb))
         return self._ranked_slice_within_budget(scored, budget)
 
+    def _search_fingerprint(self) -> Optional[tuple]:
+        """Cheap (count, max created_at) probe of the latest-run facts.
+        Returns None when Mongo is unreachable — the caller then skips the
+        cache (a fetch would fail anyway)."""
+        try:
+            latest_runs = list(
+                self.runs.find({}, {"_id": 0, "latest_run_id": 1})
+            )
+            run_ids = [r["latest_run_id"] for r in latest_runs if r.get("latest_run_id")]
+            if not run_ids:
+                return (0, None)
+            row = self.facts.find_one(
+                {"source_run_id": {"$in": run_ids}},
+                sort=[("created_at", DESCENDING)],
+                projection={"created_at": 1},
+            )
+            created = row.get("created_at") if row else None
+            created = str(created) if created is not None else None
+            return (self.facts.count_documents(
+                {"source_run_id": {"$in": run_ids}}), created)
+        except Exception as e:
+            logger.warning(
+                "distilled_facts_fingerprint_failed",
+                error=str(e),
+                error_type=type(e).__name__,
+            )
+            return None
+
     def search(self, query: str, k: int = 50) -> List[dict]:
         """Cosine-rank distilled facts against `query` and return top-k.
 
@@ -988,23 +1060,32 @@ class DistilledFactStore:
         except Exception:
             return []
 
-        # Use the cached injectable facts if available; otherwise compute
-        # a fresh dedup snapshot (no scoring, no slicing).
+        # Reuse a cached dedup snapshot across calls instead of re-fetching
+        # + re-deduping per search (the dedup pass was measured at ~28s for
+        # 1638 facts on prod). Invalidated by a fingerprint of the latest-run
+        # facts (count + max created_at) so new consolidator runs are picked
+        # up on the next search; fallback to a fresh compute when Mongo is
+        # unreachable (fingerprint None → fetch will also fail → []).
+        fingerprint = self._search_fingerprint()
         with self._cache_lock:
-            cached: List[dict] = self._injectable_cache
-        # NOTE: cached slice may have been pruned to top-K; for search we
-        # want ALL dedup'd facts so the LLM can find facts not in the top-K.
-        # Compute fresh — _fetch_injectable_facts_raw is cheap (DB read +
-        # cosine dedup, runs <50ms for ~1k facts cached in-memory).
-        try:
-            full = self._fetch_injectable_facts_raw(force_recompute=False)
-        except Exception as e:
-            logger.warning(
-                "distilled_facts_search_list_failed",
-                error=str(e),
-                error_type=type(e).__name__,
-            )
-            return []
+            cached_fp = self._search_cache_fingerprint
+            cached: List[dict] = self._search_cache
+        if cached is not None and fingerprint is not None and cached_fp == fingerprint:
+            full = cached
+        else:
+            try:
+                full = self._fetch_injectable_facts_raw(force_recompute=False)
+            except Exception as e:
+                logger.warning(
+                    "distilled_facts_search_list_failed",
+                    error=str(e),
+                    error_type=type(e).__name__,
+                )
+                return []
+            if fingerprint is not None and full:
+                with self._cache_lock:
+                    self._search_cache = full
+                    self._search_cache_fingerprint = fingerprint
 
         scored: List[Tuple[dict, float]] = []
         for f in full:
